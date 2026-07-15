@@ -18,7 +18,7 @@ Run with:
 import streamlit as st
 from dotenv import load_dotenv
 
-from views import home, trades, compare, peers, news, actions, recommendations
+from views import home, trades, compare, peers, news, actions, recommendations, advisor
 from src.dashboard_common import render_sidebar_indices, render_sidebar_holdings, DEMO
 
 load_dotenv()
@@ -37,6 +37,7 @@ pages = [
     st.Page(peers.render,           title="Peer Comparison",   url_path="peers"),
     st.Page(news.render,            title="News",              url_path="news"),
     st.Page(actions.render,         title="Suggested Actions", url_path="actions"),
+    st.Page(advisor.render,         title="AI Advisor",        url_path="advisor"),
     st.Page(recommendations.render, title="Long / Short Ideas", url_path="ideas"),
 ]
 pg = st.navigation(pages, position="hidden")
@@ -49,6 +50,17 @@ with st.sidebar:
     if c2.button("↻", help="Refresh data"):
         st.cache_data.clear()
         st.rerun()
+
+    src = st.radio(
+        "Market data",
+        ["Eastmoney", "Yahoo Finance"],
+        horizontal=True,
+        key="data_source_label",
+        help="Eastmoney is reachable from mainland China without a VPN. "
+             "Yahoo (yfinance) needs the VPN and rate-limits shared IPs "
+             "(429 Too Many Requests).",
+    )
+    st.session_state["data_source"] = "eastmoney" if src == "Eastmoney" else "yfinance"
     st.divider()
 
     for p in pages:

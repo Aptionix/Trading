@@ -27,6 +27,7 @@ pio.templates["plotly_dark"].layout.plot_bgcolor = "rgba(0,0,0,0)"
 
 from src.api_client import Trading212Client
 from src.portfolio import PortfolioAnalyzer
+from src import eastmoney_data as em
 from src.market_data import MarketDataClient, t212_ticker_to_yf
 from src.technical_analysis import sma, ema
 from src.ml_predictor import predict as ml_predict
@@ -44,6 +45,15 @@ BLACK = "#000000"
 
 # Single source of truth: set TRADING212_DEMO in .env (true=practice, false=live)
 DEMO = os.getenv("TRADING212_DEMO", "true").lower() == "true"
+
+
+def data_source() -> str:
+    """
+    Selected market-data source ("eastmoney" | "yfinance"), set by the
+    sidebar radio in dashboard.py. Cached loaders include this in their
+    cache key so switching sources never mixes data.
+    """
+    return st.session_state.get("data_source", "eastmoney")
 
 # Currency code → display symbol
 _CURRENCY_SYMBOLS = {"GBP": "£", "USD": "$", "EUR": "€", "JPY": "¥"}
@@ -87,42 +97,87 @@ def load_ticker_markers(t212_ticker: str):
 # Market-data loaders
 # ────────────────────────────────────────────────────────────
 
+# Yahoo occasionally fails a burst of requests (throttling / transient network
+# drops). A failed fetch returns an empty result, which st.cache_data would
+# otherwise pin for the whole TTL — so each yfinance-backed loader evicts its
+# own cache entry when the fetch came back empty, letting the next rerun retry
+# instead of showing empty charts and zeroed moves for minutes.
+
 @st.cache_data(ttl=300, show_spinner=False)
+def _history_cached(yf_ticker: str, days: int, source: str):
+    return MarketDataClient(source).get_stock_history(yf_ticker, days=days)
+
+
 def load_history(yf_ticker: str, days: int = 120):
-    return MarketDataClient().get_stock_history(yf_ticker, days=days)
+    source = data_source()
+    hist = _history_cached(yf_ticker, days, source)
+    if hist.empty:
+        _history_cached.clear(yf_ticker, days, source)
+    return hist
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def load_intraday(yf_ticker: str, days: int = 60, interval_minutes: int = 240):
-    return MarketDataClient().get_intraday_history(
+def _intraday_cached(yf_ticker: str, days: int, interval_minutes: int, source: str):
+    return MarketDataClient(source).get_intraday_history(
         yf_ticker, days=days, interval_minutes=interval_minutes
     )
 
 
+def load_intraday(yf_ticker: str, days: int = 60, interval_minutes: int = 240):
+    source = data_source()
+    hist = _intraday_cached(yf_ticker, days, interval_minutes, source)
+    if hist.empty:
+        _intraday_cached.clear(yf_ticker, days, interval_minutes, source)
+    return hist
+
+
 @st.cache_data(ttl=300, show_spinner=False)
+def _market_summary_cached(source: str):
+    return MarketDataClient(source).get_market_summary()
+
+
 def load_market_summary():
-    return MarketDataClient().get_market_summary()
+    source = data_source()
+    indices = _market_summary_cached(source)
+    if not indices:
+        _market_summary_cached.clear(source)
+    return indices
 
 
 @st.cache_data(ttl=600, show_spinner=False)
+def _recommendations_cached(market: str, source: str):
+    return MarketDataClient(source).get_long_short_recommendations(market=market, top_n=12)
+
+
 def load_recommendations(market: str):
-    return MarketDataClient().get_long_short_recommendations(market=market, top_n=12)
+    return _recommendations_cached(market, data_source())
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def load_ml_prediction(yf_ticker: str):
+def _ml_prediction_cached(yf_ticker: str, source: str):
     """Train + predict a 20-day direction on ~4y daily history. Cached 30 min."""
-    return ml_predict(MarketDataClient().get_stock_history(yf_ticker, days=1460))
+    return ml_predict(MarketDataClient(source).get_stock_history(yf_ticker, days=1460))
+
+
+def load_ml_prediction(yf_ticker: str):
+    return _ml_prediction_cached(yf_ticker, data_source())
 
 
 @st.cache_data(ttl=600, show_spinner=False)
+def _peer_comparison_cached(display_ticker: str, window_days: int, source: str):
+    return MarketDataClient(source).get_peer_comparison(display_ticker, window_days=window_days)
+
+
 def load_peer_comparison(display_ticker: str, window_days: int = 180):
-    return MarketDataClient().get_peer_comparison(display_ticker, window_days=window_days)
+    source = data_source()
+    pc = _peer_comparison_cached(display_ticker, window_days, source)
+    if pc is None:
+        _peer_comparison_cached.clear(display_ticker, window_days, source)
+    return pc
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def load_todays_moves(yf_tickers: tuple):
-    """Return {yf_ticker: today's % change} from the last two daily closes."""
+def _todays_moves_cached(yf_tickers: tuple, source: str):
     data = load_batch_history(yf_tickers, days=5)
     out = {}
     for t, h in data.items():
@@ -132,9 +187,21 @@ def load_todays_moves(yf_tickers: tuple):
     return out
 
 
+def load_todays_moves(yf_tickers: tuple):
+    """Return {yf_ticker: today's % change} from the last two daily closes."""
+    source = data_source()
+    moves = _todays_moves_cached(yf_tickers, source)
+    if yf_tickers and not moves:
+        _todays_moves_cached.clear(yf_tickers, source)
+    return moves
+
+
 @st.cache_data(ttl=600, show_spinner=False)
-def load_batch_history(tickers: tuple, days: int = 90):
-    """Batch-download daily history for several tickers (compare grid)."""
+def _batch_history_cached(tickers: tuple, days: int, source: str):
+    if source == "eastmoney":
+        data = em.get_batch_history(list(tickers), days)
+        if len(data) >= len(tickers) / 2:
+            return data
     import yfinance as yf
     if not tickers:
         return {}
@@ -157,6 +224,15 @@ def load_batch_history(tickers: tuple, days: int = 90):
         except Exception:
             continue
     return out
+
+
+def load_batch_history(tickers: tuple, days: int = 90):
+    """Batch-download daily history for several tickers (compare grid)."""
+    source = data_source()
+    data = _batch_history_cached(tickers, days, source)
+    if tickers and not data:
+        _batch_history_cached.clear(tickers, days, source)
+    return data
 
 
 # ────────────────────────────────────────────────────────────
@@ -183,6 +259,55 @@ def news_configured() -> bool:
 
 
 # ────────────────────────────────────────────────────────────
+# Market-regime loader + badge (deterministic; no API key needed)
+# ────────────────────────────────────────────────────────────
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _market_regime_cached(source: str):
+    from src.market_regime import compute_regime
+    indices = load_market_summary()
+    try:
+        movers = MarketDataClient(source).get_trending_stocks(n=40, market="all")
+    except Exception:
+        movers = []
+    return compute_regime(indices, movers)
+
+
+def load_market_regime():
+    """
+    Current market mood (CALM / CAUTIOUS / FEAR / PANIC) from VIX + index
+    breadth + top-mover spread. Reuses the cached indices snapshot; the movers
+    fetch is best-effort and the regime renormalises if it is unavailable.
+    """
+    source = data_source()
+    regime = _market_regime_cached(source)
+    # All components None ⇔ no market data at all — don't pin a bogus CALM.
+    if all(v is None for v in regime.get("components", {}).values()):
+        _market_regime_cached.clear(source)
+    return regime
+
+
+def render_regime_badge(regime: dict, inline: bool = False) -> None:
+    """Render a colored market-mood pill. `inline` keeps it compact for headers."""
+    if not regime:
+        return
+    color = regime.get("color", GREY)
+    emoji = regime.get("emoji", "")
+    label = regime.get("regime", "—")
+    stress = regime.get("stress", 0)
+    headline = regime.get("headline", "")
+    pad = "4px 10px" if inline else "6px 14px"
+    size = "13px" if inline else "15px"
+    st.markdown(
+        f"<span style='background:{color}22;border:1px solid {color};color:{color};"
+        f"border-radius:14px;padding:{pad};font-weight:700;font-size:{size}'>"
+        f"{emoji} {label} · stress {stress:.0f}/100</span>"
+        + ("" if inline else f"<span style='color:#8b919c;margin-left:10px'>{headline}</span>"),
+        unsafe_allow_html=True,
+    )
+
+
+# ────────────────────────────────────────────────────────────
 # Portfolio frame helper
 # ────────────────────────────────────────────────────────────
 
@@ -198,23 +323,28 @@ def get_portfolio_frame():
     return cash, positions, analyzer, analyzer.df, summary
 
 
-def _quote_row(name: str, value_str: str, pct: float, change_str: str) -> None:
+def _quote_row(name: str, value_str: str, pct: Optional[float], change_str: str) -> None:
     """
     One quote line: grey name on the left, brighter right-aligned value,
     then a colored change line (arrow + amount + %). Shared by the indices
     and top-holdings sidebar boxes for a consistent format.
+    pct=None renders an em-dash (market data unavailable) instead of a fake 0.
     """
-    color = GREEN if pct >= 0 else RED
-    arrow = "▲" if pct >= 0 else "▼"
-    sign = "+" if pct >= 0 else ""
+    if pct is None:
+        change_html = "<div style='color:#8b919c;text-align:right'>—</div>"
+    else:
+        color = GREEN if pct >= 0 else RED
+        arrow = "▲" if pct >= 0 else "▼"
+        sign = "+" if pct >= 0 else ""
+        change_html = (f"<div style='color:{color};text-align:right'>{arrow} {change_str} "
+                       f"({sign}{pct:.2f}%)</div>")
     st.markdown(
         f"<div style='font-size:12px;line-height:1.3;margin-bottom:6px'>"
         f"<div style='display:flex;justify-content:space-between;align-items:baseline'>"
         f"<span style='color:#8b919c'>{name}</span>"
         f"<span style='color:#FFFFFF;font-weight:700;font-size:13px'>{value_str}</span>"
         f"</div>"
-        f"<div style='color:{color};text-align:right'>{arrow} {change_str} "
-        f"({sign}{pct:.2f}%)</div>"
+        f"{change_html}"
         f"</div>",
         unsafe_allow_html=True,
     )
@@ -244,12 +374,17 @@ def render_sidebar_holdings() -> None:
     yf_map = {r["ticker"]: t212_ticker_to_yf(r["t212_ticker"]) for _, r in top.iterrows()}
     moves = load_todays_moves(tuple(yf_map.values()))
 
-    st.sidebar.markdown("**Top Holdings**")
+    st.sidebar.markdown("**Top Holdings** · today's move")
     box = st.sidebar.container(border=True)
     with box:
         for _, r in top.iterrows():
-            pct = moves.get(yf_map[r["ticker"]], 0.0)
+            pct = moves.get(yf_map[r["ticker"]])
             value = r["value"]
+            if pct is None:
+                # No market data (e.g. Yahoo fetch failed) — show unknown,
+                # not a fake flat move.
+                _quote_row(r["ticker"], f"£{value:,.0f}", None, "")
+                continue
             amt = value * pct / 100.0  # approx GBP move today (ignores intraday FX)
             sign = "+" if amt >= 0 else ""
             _quote_row(r["ticker"], f"£{value:,.0f}", pct, f"{sign}£{amt:,.0f}")

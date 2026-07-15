@@ -13,6 +13,7 @@ from typing import List, Dict, Any, Optional
 import yfinance as yf
 import pandas as pd
 
+from src import eastmoney_data as em
 from src.technical_analysis import analyze as ta_analyze
 
 
@@ -221,7 +222,17 @@ def t212_ticker_to_yf(t212_ticker: str) -> str:
 # ------------------------------------------------------------------ #
 
 class MarketDataClient:
-    """Fetches market data and trending stocks using yfinance."""
+    """
+    Fetches market data and trending stocks.
+
+    source="eastmoney" (default) uses Eastmoney's free API (reachable from
+    mainland China without a VPN) and falls back to yfinance per call when
+    Eastmoney has no data (e.g. ^VIX) or is unreachable. source="yfinance"
+    uses Yahoo directly.
+    """
+
+    def __init__(self, source: str = "eastmoney"):
+        self.source = source if source in ("eastmoney", "yfinance") else "eastmoney"
 
     # ---------------------------------------------------------------- #
     # Market overview                                                    #
@@ -234,24 +245,36 @@ class MarketDataClient:
         Returns:
             List of {name, symbol, price, change, change_percent}.
         """
+        quotes = em.get_quotes(list(_INDICES.values())) if self.source == "eastmoney" else {}
         results = []
         for name, symbol in _INDICES.items():
-            try:
-                hist = yf.Ticker(symbol).history(period="5d")
-                if len(hist) < 2:
-                    continue
-                current = float(hist["Close"].iloc[-1])
-                prev = float(hist["Close"].iloc[-2])
-                results.append({
-                    "name": name,
-                    "symbol": symbol,
-                    "price": round(current, 2),
-                    "change": round(current - prev, 2),
-                    "change_percent": round((current - prev) / prev * 100, 2),
-                })
-            except Exception:
+            q = quotes.get(symbol) or self._index_quote_yf(symbol)
+            if q is None:
                 continue
+            results.append({
+                "name": name,
+                "symbol": symbol,
+                "price": round(q["price"], 2),
+                "change": round(q["change"], 2),
+                "change_percent": round(q["change_percent"], 2),
+            })
         return results
+
+    @staticmethod
+    def _index_quote_yf(symbol: str) -> Optional[Dict[str, float]]:
+        try:
+            hist = yf.Ticker(symbol).history(period="5d")
+            if len(hist) < 2:
+                return None
+            current = float(hist["Close"].iloc[-1])
+            prev = float(hist["Close"].iloc[-2])
+            return {
+                "price": current,
+                "change": current - prev,
+                "change_percent": (current - prev) / prev * 100,
+            }
+        except Exception:
+            return None
 
     # ---------------------------------------------------------------- #
     # Trending movers                                                    #
@@ -343,6 +366,10 @@ class MarketDataClient:
 
     def get_stock_history(self, ticker: str, days: int = 30) -> pd.DataFrame:
         """Fetch daily OHLCV history for a single ticker."""
+        if self.source == "eastmoney":
+            hist = em.get_history(ticker, days)
+            if not hist.empty:
+                return hist
         try:
             return yf.Ticker(ticker).history(period=f"{days}d")
         except Exception as e:
@@ -361,7 +388,11 @@ class MarketDataClient:
         Returns an OHLCV DataFrame, or empty on failure.
         """
         try:
-            raw = yf.Ticker(ticker).history(period=f"{days}d", interval="60m")
+            raw = pd.DataFrame()
+            if self.source == "eastmoney":
+                raw = em.get_history(ticker, days, interval_minutes=60)
+            if raw.empty:
+                raw = yf.Ticker(ticker).history(period=f"{days}d", interval="60m")
             if raw.empty:
                 return pd.DataFrame()
 
@@ -406,26 +437,18 @@ class MarketDataClient:
         etf = info["etf"]
         symbols = list(dict.fromkeys(info["members"] + [etf]))
 
-        try:
-            # Fetch 2y so the trailing 1-year return has enough lookback;
-            # the rebased chart only uses the tail window_days slice.
-            raw = yf.download(
-                " ".join(symbols), period="2y", auto_adjust=True,
-                progress=False, group_by="ticker",
-            )
-        except Exception as e:
-            print(f"[market_data] peer download failed: {e}")
-            return None
+        # Fetch 2y so the trailing 1-year return has enough lookback;
+        # the rebased chart only uses the tail window_days slice.
+        data = self._batch_ohlc(symbols, days=730, period="2y")
 
         closes = {}
         for sym in symbols:
-            try:
-                if sym in raw.columns.get_level_values(0):
-                    s = raw[sym]["Close"].dropna()
-                    if len(s) > 5:
-                        closes[sym] = s
-            except Exception:
+            hist = data.get(sym)
+            if hist is None:
                 continue
+            s = hist["Close"].dropna()
+            if len(s) > 5:
+                closes[sym] = s
 
         if not closes:
             return None
@@ -490,25 +513,13 @@ class MarketDataClient:
             daily_change, rsi14, reasons — sorted by |score| descending.
         """
         tickers = self._market_tickers(market)
-
-        try:
-            raw = yf.download(
-                " ".join(tickers),
-                period="3mo",
-                auto_adjust=True,
-                progress=False,
-                group_by="ticker",
-            )
-        except Exception as e:
-            print(f"[market_data] recommendation download failed: {e}")
-            return []
+        data = self._batch_ohlc(tickers, days=92, period="3mo")
 
         recs = []
         for ticker in tickers:
             try:
-                if ticker in raw.columns.get_level_values(0):
-                    hist = raw[ticker].dropna()
-                else:
+                hist = data.get(ticker)
+                if hist is None:
                     continue
 
                 result = ta_analyze(hist)
@@ -541,6 +552,37 @@ class MarketDataClient:
             return UK_TOP20
         return ALL_WATCHLIST
 
+    def _batch_ohlc(self, tickers: List[str], days: int, period: str) -> Dict[str, pd.DataFrame]:
+        """
+        Daily OHLCV per ticker. Eastmoney fetches one ticker per request
+        (paced); yfinance is used for source="yfinance" or as fallback when
+        Eastmoney returns nothing at all.
+        """
+        if self.source == "eastmoney":
+            data = em.get_batch_history(tickers, days)
+            if len(data) >= len(tickers) / 2:
+                return data
+
+        try:
+            raw = yf.download(
+                " ".join(tickers), period=period, auto_adjust=True,
+                progress=False, group_by="ticker",
+            )
+        except Exception as e:
+            print(f"[market_data] batch download failed: {e}")
+            return {}
+
+        out = {}
+        for t in tickers:
+            try:
+                if t in raw.columns.get_level_values(0):
+                    hist = raw[t].dropna()
+                    if len(hist) > 1:
+                        out[t] = hist
+            except Exception:
+                continue
+        return out
+
     def _fetch_movers(
         self,
         tickers: List[str],
@@ -550,6 +592,27 @@ class MarketDataClient:
         """Download data for tickers and return sorted movers."""
         if not tickers:
             return []
+
+        # Eastmoney: live snapshot for all tickers in one bulk request.
+        # Require decent coverage — a partial snapshot (e.g. one bulk chunk
+        # failing) would silently drop real movers.
+        if self.source == "eastmoney":
+            quotes = em.get_quotes(tickers)
+            if len(quotes) >= len(tickers) / 2:
+                results = [
+                    {
+                        "ticker": t,
+                        "name": ticker_name(t),
+                        "price": round(q["price"], 2),
+                        "change_percent": round(q["change_percent"], 2),
+                        "volume": q["volume"],
+                    }
+                    for t, q in quotes.items()
+                ]
+                key = (lambda x: abs(x["change_percent"])) if sort_by_abs else (lambda x: x["change_percent"])
+                results.sort(key=key, reverse=sort_by_abs)
+                return results[:n]
+            # fall through to yfinance if Eastmoney returned nothing
 
         try:
             raw = yf.download(
