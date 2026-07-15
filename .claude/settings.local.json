@@ -6,7 +6,17 @@
       "WebFetch(domain:docs.trading212.com)",
       "Bash(python auth_probe.py)",
       "Bash(python -c ' *)",
-      "WebFetch(domain:t212public-api-v2-docs.redoc.ly)"
+      "WebFetch(domain:t212public-api-v2-docs.redoc.ly)",
+      "Read(//Users/cristonial/Library/LaunchAgents/**)",
+      "Bash(crontab -l)",
+      "Bash(git rm *)",
+      "Bash(git add *)",
+      "Bash(git commit -m 'Remove email reporting and scheduled monitor *)",
+      "Bash(git push *)",
+      "Bash(/opt/anaconda3/bin/python -m pip install \"openai>=1.40.0\")",
+      "Bash(/opt/anaconda3/bin/python -m streamlit run dashboard.py --server.port 8521 --server.headless true)",
+      "Bash(echo \"launched pid $!\")",
+      "Bash(curl -s -o /dev/null -w \"HTTP %{http_code}\\\\n\" http://localhost:8521/healthz)"
     ]
   }
 }

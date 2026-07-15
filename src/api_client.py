@@ -71,10 +71,19 @@ class Trading212Client:
     # ------------------------------------------------------------------ #
 
     def _get(self, path: str, params: Optional[Dict] = None) -> Any:
-        """GET with automatic retry on 429 rate-limit responses."""
+        """GET with automatic retry on 429s and transient connection errors."""
         url = f"{self.base_url}{path}"
         for attempt in range(_MAX_RETRIES):
-            r = self.session.get(url, params=params, timeout=15)
+            try:
+                r = self.session.get(url, params=params, timeout=15)
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                # T212's Cloudflare edge occasionally drops connections
+                # mid-TLS (SSLEOFError) — back off and retry.
+                wait = 2.0 * (attempt + 1)
+                print(f"[T212] {type(e).__name__} — retrying in {wait:.0f}s "
+                      f"(attempt {attempt+1}/{_MAX_RETRIES})")
+                time.sleep(wait)
+                continue
             if r.status_code == 429:
                 # Prefer x-ratelimit-reset (Unix timestamp) over Retry-After
                 reset_ts = r.headers.get("x-ratelimit-reset")
@@ -107,6 +116,10 @@ class Trading212Client:
             # base_url also carries — strip it so we don't double the path.
             if next_path.startswith("/api/v0"):
                 next_path = next_path[len("/api/v0"):]
+            # API quirk: nextPagePath renames the filter param to
+            # 'instrumentCode', which the endpoint ignores (verified live) —
+            # follow-up pages silently lose the filter. Rename it back.
+            next_path = next_path.replace("instrumentCode=", "ticker=")
             data = self._get(next_path)
             items.extend(data.get("items", []))
             pages += 1
@@ -203,6 +216,10 @@ class Trading212Client:
         for entry in self.get_order_history(limit=50, max_pages=max_pages, ticker=t212_ticker):
             order = entry.get("order", {})
             fill = entry.get("fill", {})
+            # Guard against unfiltered rows (the server-side filter has been
+            # observed to drop off on paginated follow-ups).
+            if order.get("ticker") != t212_ticker:
+                continue
             if order.get("status") != "FILLED":
                 continue
             price = fill.get("price")

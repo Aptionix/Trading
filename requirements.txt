@@ -9,6 +9,6 @@ ipywidgets>=7.6.0
 scikit-learn>=1.0.0
 scipy>=1.7.0
 yfinance>=0.2.0
-schedule>=1.2.0
 streamlit>=1.30.0
 plotly>=5.18.0
+openai>=1.40.0   # DeepSeek API (OpenAI-compatible) for the AI Advisor

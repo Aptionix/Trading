@@ -107,7 +107,7 @@ def render():
                 x=[marker_x(m["date"]) for m in sells],
                 y=[m["price"] for m in sells], mode="markers", name="Your SELL",
                 marker=dict(symbol="triangle-down", size=14, color=RED, line=dict(width=1, color="white")),
-                text=[f"SELL {m['quantity']} @ {m['price']:.2f}" for m in sells], hoverinfo="text"))
+                text=[f"SELL {abs(m['quantity'])} @ {m['price']:.2f}" for m in sells], hoverinfo="text"))
 
         fig.update_layout(height=500, yaxis_title="Price")
         st.plotly_chart(fig, use_container_width=True)

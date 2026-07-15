@@ -4,10 +4,14 @@ import pandas as pd
 import streamlit as st
 
 from src.market_data import t212_ticker_to_yf
+from src.market_regime import apply_regime_to_score
 from src.risk_analysis import RiskAnalyzer
 from src.trading_signals import SignalGenerator
-from src.technical_analysis import analyze as ta_analyze
-from src.dashboard_common import get_portfolio_frame, load_history, load_ml_prediction
+from src.technical_analysis import analyze as ta_analyze, label_for_score
+from src.dashboard_common import (
+    get_portfolio_frame, load_history, load_ml_prediction,
+    load_market_regime, render_regime_badge,
+)
 
 
 def render():
@@ -19,6 +23,10 @@ def render():
         return
 
     total_value = summary.get("total_value", 0)
+
+    # Market context — technical scores below are adjusted for this regime.
+    regime = load_market_regime()
+    render_regime_badge(regime)
 
     st.subheader("Portfolio-Level Signals")
     risk = RiskAnalyzer(df, cash.get("free", 0))
@@ -49,6 +57,7 @@ def render():
     st.divider()
     st.subheader("Per-Holding Technical + ML Action")
     st.caption("Technical: MA5/MA10 · EMA · RSI · MACD · Bollinger · Stochastic · OBV · crossovers. "
+               "**Mkt Score** is the technical score adjusted for the current market regime. "
                "ML: gradient-boosting 20-day direction with out-of-sample accuracy.")
 
     rows = []
@@ -58,10 +67,12 @@ def render():
             ta = ta_analyze(load_history(yf_t, days=120))
             ml = load_ml_prediction(yf_t)
             if ta:
+                adj_score = apply_regime_to_score(ta["score"], regime)
                 rows.append({
                     "Ticker": h["ticker"],
-                    "Technical": ta["recommendation"],
+                    "Technical": label_for_score(adj_score),
                     "Score": ta["score"],
+                    "Mkt Score": adj_score,
                     "RSI": ta["rsi14"],
                     "ML 20d": ml["direction"] if ml else "—",
                     "ML Conf": ml["probability_up"] if ml else float("nan"),
@@ -70,10 +81,10 @@ def render():
                 })
 
     if rows:
-        action_df = pd.DataFrame(rows).sort_values("Score", ascending=False)
+        action_df = pd.DataFrame(rows).sort_values("Mkt Score", ascending=False)
         st.dataframe(
             action_df.style.format({
-                "Score": "{:+d}", "RSI": "{:.0f}", "ML Conf": "{:.0%}",
+                "Score": "{:+d}", "Mkt Score": "{:+d}", "RSI": "{:.0f}", "ML Conf": "{:.0%}",
                 "ML Acc": "{:.0%}", "Your P&L %": "{:+.2f}%",
             }, na_rep="—"),
             use_container_width=True, hide_index=True)

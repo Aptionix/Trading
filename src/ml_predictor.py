@@ -67,9 +67,10 @@ def _build_features(history: pd.DataFrame) -> pd.DataFrame:
     vol_ma = volume.rolling(20).mean()
     df["vol_ratio"] = volume / vol_ma.replace(0, np.nan)
 
-    # Target: future direction
+    # Target: future direction. NaN where the future is unknown (last HORIZON
+    # rows) — a plain bool cast would silently label those rows 0/DOWN.
     future_return = close.shift(-HORIZON) / close - 1
-    df["y"] = (future_return > 0).astype(int)
+    df["y"] = (future_return > 0).astype(float).where(future_return.notna())
 
     # Rows where the future label is unknown (the most recent HORIZON rows)
     # keep their features for prediction but drop them from training later.
@@ -111,10 +112,11 @@ def predict(history: pd.DataFrame) -> Optional[Dict[str, Any]]:
     X = labelled[FEATURE_COLS].values
     y = labelled["y"].values
 
-    # Time-series holdout: train on first 80%, test on last 20%.
+    # Time-series holdout: train on first 80%, test on last 20%, purging the
+    # HORIZON rows before the split whose labels overlap the test window.
     split = int(len(X) * 0.8)
-    X_train, X_test = X[:split], X[split:]
-    y_train, y_test = y[:split], y[split:]
+    X_train, X_test = X[:split - HORIZON], X[split:]
+    y_train, y_test = y[:split - HORIZON], y[split:]
 
     model = GradientBoostingClassifier(
         n_estimators=120, max_depth=3, learning_rate=0.05,
