@@ -155,7 +155,8 @@ def _ml_bundle_cached(holdings: tuple, session: str):
     peers = [m for g in PEER_GROUPS.values() for m in g["members"]]
     tickers = list(dict.fromkeys(ALL_WATCHLIST + peers + list(holdings)))
     client = MarketDataClient()
-    raw = client.get_batch_history(tickers + policy.policy_symbols(), days=ml.HISTORY_DAYS, period="10y")
+    raw = client.get_batch_history(tickers + policy.policy_symbols() + ml.VOL_INDEX,
+                                   days=ml.HISTORY_DAYS, period="10y")
     bundle = ml.run(raw, tickers, earnings=client.get_earnings_dates(tickers))
     if bundle is not None:
         bundle["exposures"] = policy.exposures(ml.prepare(raw), tickers)

@@ -18,9 +18,14 @@ stock.
              from what works in a rate shock.
 
 2. Next session (intraday, flat by the close)
-   Direction: P(close > open) for the next session.
+   Direction: P(close > open) for the next session. Inputs include each
+              stock's 3-month intraday and overnight returns relative to its
+              market: intraday returns tend to persist during the day, while
+              strong overnight returns are followed by weaker days (Lou, Polk
+              & Skouras, 2019).
    Range    : expected (high - low) / open for the next session, from a
               log-linear model on recent ranges, market volatility and range,
+              implied volatility (VIX level and its 30-day vs 3-month ratio),
               volume, and whether the session follows an earnings report.
               Volatility clusters, so this is far more predictable than
               direction.
@@ -76,8 +81,10 @@ LT_FEATS = [f + "_rk" for f in LT_STOCK] + LT_MACRO
 
 ST_FEATS = ["r1_z", "r5_z", "gap_z", "intra_z", "clv", "rng_ratio", "rng_5_22", "vlm_ratio",
             "ma5_gap_z", "ma20_gap_z", "exc1_z", "bench_r1", "bench_intra", "bench_vol_1m",
-            "shy_1d", "ief_1d", "uup_1d", "uso_1d", "hyg_1d", "beta"]
-RANGE_FEATS = ["rng_1", "rng_5", "rng_22", "bench_vol_1m", "bench_rng", "vlm_ratio"]  # used in logs
+            "shy_1d", "ief_1d", "uup_1d", "uso_1d", "hyg_1d", "beta", "imom_63", "omom_63"]
+RANGE_FEATS = ["rng_1", "rng_5", "rng_22", "bench_vol_1m", "bench_rng", "vlm_ratio",
+               "vix_1d", "vix_ts"]  # used in logs
+VOL_INDEX = ["^VIX", "^VIX3M"]  # S&P 500 implied volatility, 30-day and 3-month
 
 # label, value format ("pct" | "x" | "num")
 LT_LABELS = {
@@ -174,6 +181,10 @@ def _macro_frame(data: Dict[str, pd.DataFrame]) -> pd.DataFrame:
     m["china_3m"] = _ret(c["FXI"], 63)
     for f in ("SHY", "IEF", "UUP", "USO", "HYG"):
         m[f"{f.lower()}_1d"] = c[f].pct_change()
+    vix, vix3m = (data[s]["Close"].reindex(spy.index).ffill() if s in data
+                  else pd.Series(np.nan, index=spy.index) for s in VOL_INDEX)
+    m["vix_1d"] = vix / 100 / np.sqrt(252)  # implied daily volatility
+    m["vix_ts"] = vix / vix3m               # above 1 when near-term fear exceeds 3-month
     return m
 
 
@@ -282,9 +293,14 @@ def _build_panel(data: Dict[str, pd.DataFrame], tickers: List[str],
         if t in data and benchmark_for(t) in data and len(data[t]) > 60
     ]
     p = pd.concat(frames).reset_index().replace([np.inf, -np.inf], np.nan)
+    p["onight"] = np.log1p(p["r1"]) - np.log1p(p["intra"])
     g = p.groupby(["date", "mkt"])
     for f in LT_STOCK:
         p[f + "_rk"] = g[f].rank(pct=True)
+    # 3-month average intraday / overnight return relative to the same market's cross-section
+    for col, src in (("imom_63", "intra"), ("omom_63", "onight")):
+        rel = p[src] - g[src].transform("mean")
+        p[col] = rel.groupby(p["ticker"]).transform(lambda x: x.rolling(63, min_periods=31).mean())
     return p
 
 
@@ -533,8 +549,9 @@ def run(raw: Dict[str, pd.DataFrame], tickers: List[str], now: Optional[pd.Times
         st        DataFrame by ticker: exp_range, cost, range_to_cost, earn_next,
                   p_up, reasons
         st_eval   walk-forward record of the direction model
-        range_eval  out-of-sample R^2 of the range model vs a naive one, and the
-                  range multiple on earnings sessions
+        range_eval  out-of-sample R^2 of the range model vs a naive one, the
+                  range multiple on earnings sessions, and the latest VIX level
+                  and 30-day / 3-month ratio (when available)
         asof      {"US": date, "UK": date} last completed session per market;
                   the next-session view is for the session after it
     """
@@ -585,7 +602,7 @@ def run(raw: Dict[str, pd.DataFrame], tickers: List[str], now: Optional[pd.Times
     rl = panel.dropna(subset=core)
     rl = rl[(rl[core] > 0).all(axis=1)]
     Xr, yr = _range_X(rl), np.log(rl["rng_next"])
-    fill = Xr.median()
+    fill = Xr.median().fillna(0.0)
     Xr = Xr.fillna(fill)
     split = (rl["date"] < cal[-ST_TEST_DAYS]).values
     rm = LinearRegression().fit(Xr[split], yr[split])
@@ -595,6 +612,10 @@ def run(raw: Dict[str, pd.DataFrame], tickers: List[str], now: Optional[pd.Times
     }
     rm = LinearRegression().fit(Xr, yr)
     range_eval["earn_mult"] = float(np.exp(rm.coef_[list(Xr.columns).index("earn_next")]))
+    vx = panel.loc[panel["mkt"] == "US", ["date", "vix_1d", "vix_ts"]].dropna().sort_values("date")
+    if len(vx):
+        range_eval["vix"] = float(vx["vix_1d"].iloc[-1] * 100 * np.sqrt(252))
+        range_eval["vix_ts"] = float(vx["vix_ts"].iloc[-1])
 
     st_ = latest[["date", "mkt", "r1", "intra", "clv", "vlm_ratio", "rng_5", "rng_22", "rng_5_22",
                   "earn_next"]].copy()

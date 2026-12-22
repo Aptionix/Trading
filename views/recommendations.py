@@ -128,9 +128,10 @@ def _render_intraday(bundle: dict) -> None:
         c[3].metric("Round-trip cost (est.)", f"{ev['cost_bp_us']:.0f} / {ev['cost_bp_uk']:.0f} bp",
                     help="US / UK in a GBP Trading 212 account: 0.15% FX fee each way for US "
                          "shares, 0.5% stamp duty on UK buys, plus spread")
+        vix = f" · VIX {rv['vix']:.1f}, {rv['vix_ts']:.2f}x its 3-month level" if "vix" in rv else ""
         st.markdown(f"**Range model** · out-of-sample R² {rv['r2']:.2f} vs {rv['r2_naive']:.2f} "
                     f"for 'same range as last session' · sessions after an earnings report move "
-                    f"~{rv['earn_mult']:.1f}x more")
+                    f"~{rv['earn_mult']:.1f}x more{vix}")
     if not ev["edge"]:
         why = []
         if not ev["beats_chance"]:
