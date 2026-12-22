@@ -11,4 +11,3 @@ scipy>=1.7.0
 yfinance>=0.2.0
 streamlit>=1.30.0
 plotly>=5.18.0
-openai>=1.40.0   # DeepSeek API (OpenAI-compatible) for the AI Advisor

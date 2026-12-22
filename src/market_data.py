@@ -9,11 +9,11 @@ Three watchlists:
   UK_TOP20      — FTSE 100 top 20 by market cap (use .L suffix for yfinance)
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional
 import yfinance as yf
 import pandas as pd
 
-from src import eastmoney_data as em
 from src.technical_analysis import analyze as ta_analyze
 
 
@@ -222,17 +222,7 @@ def t212_ticker_to_yf(t212_ticker: str) -> str:
 # ------------------------------------------------------------------ #
 
 class MarketDataClient:
-    """
-    Fetches market data and trending stocks.
-
-    source="eastmoney" (default) uses Eastmoney's free API (reachable from
-    mainland China without a VPN) and falls back to yfinance per call when
-    Eastmoney has no data (e.g. ^VIX) or is unreachable. source="yfinance"
-    uses Yahoo directly.
-    """
-
-    def __init__(self, source: str = "eastmoney"):
-        self.source = source if source in ("eastmoney", "yfinance") else "eastmoney"
+    """Fetches market data and trending stocks using yfinance."""
 
     # ---------------------------------------------------------------- #
     # Market overview                                                    #
@@ -245,36 +235,24 @@ class MarketDataClient:
         Returns:
             List of {name, symbol, price, change, change_percent}.
         """
-        quotes = em.get_quotes(list(_INDICES.values())) if self.source == "eastmoney" else {}
         results = []
         for name, symbol in _INDICES.items():
-            q = quotes.get(symbol) or self._index_quote_yf(symbol)
-            if q is None:
+            try:
+                hist = yf.Ticker(symbol).history(period="5d")
+                if len(hist) < 2:
+                    continue
+                current = float(hist["Close"].iloc[-1])
+                prev = float(hist["Close"].iloc[-2])
+                results.append({
+                    "name": name,
+                    "symbol": symbol,
+                    "price": round(current, 2),
+                    "change": round(current - prev, 2),
+                    "change_percent": round((current - prev) / prev * 100, 2),
+                })
+            except Exception:
                 continue
-            results.append({
-                "name": name,
-                "symbol": symbol,
-                "price": round(q["price"], 2),
-                "change": round(q["change"], 2),
-                "change_percent": round(q["change_percent"], 2),
-            })
         return results
-
-    @staticmethod
-    def _index_quote_yf(symbol: str) -> Optional[Dict[str, float]]:
-        try:
-            hist = yf.Ticker(symbol).history(period="5d")
-            if len(hist) < 2:
-                return None
-            current = float(hist["Close"].iloc[-1])
-            prev = float(hist["Close"].iloc[-2])
-            return {
-                "price": current,
-                "change": current - prev,
-                "change_percent": (current - prev) / prev * 100,
-            }
-        except Exception:
-            return None
 
     # ---------------------------------------------------------------- #
     # Trending movers                                                    #
@@ -366,10 +344,6 @@ class MarketDataClient:
 
     def get_stock_history(self, ticker: str, days: int = 30) -> pd.DataFrame:
         """Fetch daily OHLCV history for a single ticker."""
-        if self.source == "eastmoney":
-            hist = em.get_history(ticker, days)
-            if not hist.empty:
-                return hist
         try:
             return yf.Ticker(ticker).history(period=f"{days}d")
         except Exception as e:
@@ -388,11 +362,7 @@ class MarketDataClient:
         Returns an OHLCV DataFrame, or empty on failure.
         """
         try:
-            raw = pd.DataFrame()
-            if self.source == "eastmoney":
-                raw = em.get_history(ticker, days, interval_minutes=60)
-            if raw.empty:
-                raw = yf.Ticker(ticker).history(period=f"{days}d", interval="60m")
+            raw = yf.Ticker(ticker).history(period=f"{days}d", interval="60m")
             if raw.empty:
                 return pd.DataFrame()
 
@@ -539,6 +509,25 @@ class MarketDataClient:
         recs.sort(key=lambda x: abs(x["score"]), reverse=True)
         return recs[:top_n]
 
+    def get_batch_history(self, tickers: List[str], days: int, period: str) -> Dict[str, pd.DataFrame]:
+        """Daily OHLCV for many tickers. `period` is the yfinance equivalent of `days` (e.g. "10y")."""
+        return self._batch_ohlc(tickers, days=days, period=period)
+
+    def get_earnings_dates(self, tickers: List[str], limit: int = 48) -> Dict[str, pd.DatetimeIndex]:
+        """
+        Earnings announcement timestamps (tz-aware, past and scheduled) per ticker,
+        ~12 years at limit=48. Tickers whose lookup fails are left out.
+        """
+        def one(t):
+            try:
+                e = yf.Ticker(t).get_earnings_dates(limit=limit)
+                return t, (pd.DatetimeIndex(e.index) if e is not None and len(e) else None)
+            except Exception:
+                return t, None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return {t: idx for t, idx in pool.map(one, tickers) if idx is not None}
+
     # ---------------------------------------------------------------- #
     # Internal helpers                                                   #
     # ---------------------------------------------------------------- #
@@ -553,16 +542,7 @@ class MarketDataClient:
         return ALL_WATCHLIST
 
     def _batch_ohlc(self, tickers: List[str], days: int, period: str) -> Dict[str, pd.DataFrame]:
-        """
-        Daily OHLCV per ticker. Eastmoney fetches one ticker per request
-        (paced); yfinance is used for source="yfinance" or as fallback when
-        Eastmoney returns nothing at all.
-        """
-        if self.source == "eastmoney":
-            data = em.get_batch_history(tickers, days)
-            if len(data) >= len(tickers) / 2:
-                return data
-
+        """Daily OHLCV per ticker from one yfinance batch download."""
         try:
             raw = yf.download(
                 " ".join(tickers), period=period, auto_adjust=True,
@@ -592,27 +572,6 @@ class MarketDataClient:
         """Download data for tickers and return sorted movers."""
         if not tickers:
             return []
-
-        # Eastmoney: live snapshot for all tickers in one bulk request.
-        # Require decent coverage — a partial snapshot (e.g. one bulk chunk
-        # failing) would silently drop real movers.
-        if self.source == "eastmoney":
-            quotes = em.get_quotes(tickers)
-            if len(quotes) >= len(tickers) / 2:
-                results = [
-                    {
-                        "ticker": t,
-                        "name": ticker_name(t),
-                        "price": round(q["price"], 2),
-                        "change_percent": round(q["change_percent"], 2),
-                        "volume": q["volume"],
-                    }
-                    for t, q in quotes.items()
-                ]
-                key = (lambda x: abs(x["change_percent"])) if sort_by_abs else (lambda x: x["change_percent"])
-                results.sort(key=key, reverse=sort_by_abs)
-                return results[:n]
-            # fall through to yfinance if Eastmoney returned nothing
 
         try:
             raw = yf.download(

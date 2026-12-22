@@ -27,10 +27,10 @@ pio.templates["plotly_dark"].layout.plot_bgcolor = "rgba(0,0,0,0)"
 
 from src.api_client import Trading212Client
 from src.portfolio import PortfolioAnalyzer
-from src import eastmoney_data as em
-from src.market_data import MarketDataClient, t212_ticker_to_yf
+from src.market_data import MarketDataClient, t212_ticker_to_yf, ALL_WATCHLIST, PEER_GROUPS
 from src.technical_analysis import sma, ema
-from src.ml_predictor import predict as ml_predict
+from src import ml_predictor as ml
+from src import policy
 from src.news_client import NewsClient
 
 # ────────────────────────────────────────────────────────────
@@ -45,15 +45,6 @@ BLACK = "#000000"
 
 # Single source of truth: set TRADING212_DEMO in .env (true=practice, false=live)
 DEMO = os.getenv("TRADING212_DEMO", "true").lower() == "true"
-
-
-def data_source() -> str:
-    """
-    Selected market-data source ("eastmoney" | "yfinance"), set by the
-    sidebar radio in dashboard.py. Cached loaders include this in their
-    cache key so switching sources never mixes data.
-    """
-    return st.session_state.get("data_source", "eastmoney")
 
 # Currency code → display symbol
 _CURRENCY_SYMBOLS = {"GBP": "£", "USD": "$", "EUR": "€", "JPY": "¥"}
@@ -104,80 +95,122 @@ def load_ticker_markers(t212_ticker: str):
 # instead of showing empty charts and zeroed moves for minutes.
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _history_cached(yf_ticker: str, days: int, source: str):
-    return MarketDataClient(source).get_stock_history(yf_ticker, days=days)
+def _history_cached(yf_ticker: str, days: int):
+    return MarketDataClient().get_stock_history(yf_ticker, days=days)
 
 
 def load_history(yf_ticker: str, days: int = 120):
-    source = data_source()
-    hist = _history_cached(yf_ticker, days, source)
+    hist = _history_cached(yf_ticker, days)
     if hist.empty:
-        _history_cached.clear(yf_ticker, days, source)
+        _history_cached.clear(yf_ticker, days)
     return hist
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _intraday_cached(yf_ticker: str, days: int, interval_minutes: int, source: str):
-    return MarketDataClient(source).get_intraday_history(
+def _intraday_cached(yf_ticker: str, days: int, interval_minutes: int):
+    return MarketDataClient().get_intraday_history(
         yf_ticker, days=days, interval_minutes=interval_minutes
     )
 
 
 def load_intraday(yf_ticker: str, days: int = 60, interval_minutes: int = 240):
-    source = data_source()
-    hist = _intraday_cached(yf_ticker, days, interval_minutes, source)
+    hist = _intraday_cached(yf_ticker, days, interval_minutes)
     if hist.empty:
-        _intraday_cached.clear(yf_ticker, days, interval_minutes, source)
+        _intraday_cached.clear(yf_ticker, days, interval_minutes)
     return hist
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _market_summary_cached(source: str):
-    return MarketDataClient(source).get_market_summary()
+def _market_summary_cached():
+    return MarketDataClient().get_market_summary()
 
 
 def load_market_summary():
-    source = data_source()
-    indices = _market_summary_cached(source)
+    indices = _market_summary_cached()
     if not indices:
-        _market_summary_cached.clear(source)
+        _market_summary_cached.clear()
     return indices
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _recommendations_cached(market: str, source: str):
-    return MarketDataClient(source).get_long_short_recommendations(market=market, top_n=12)
+def _recommendations_cached(market: str):
+    return MarketDataClient().get_long_short_recommendations(market=market, top_n=12)
 
 
 def load_recommendations(market: str):
-    return _recommendations_cached(market, data_source())
+    return _recommendations_cached(market)
+
+
+def holdings_yf() -> tuple:
+    """Current holdings as yfinance symbols (sorted, for stable cache keys)."""
+    _, _, _, df, _ = get_portfolio_frame()
+    if df.empty:
+        return ()
+    return tuple(sorted({t212_ticker_to_yf(t) for t in df["t212_ticker"]}))
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _ml_bundle_cached(holdings: tuple, session: str):
+    """~10y daily history for watchlist + peers + holdings, then train/validate/score."""
+    peers = [m for g in PEER_GROUPS.values() for m in g["members"]]
+    tickers = list(dict.fromkeys(ALL_WATCHLIST + peers + list(holdings)))
+    client = MarketDataClient()
+    raw = client.get_batch_history(tickers + policy.policy_symbols(), days=ml.HISTORY_DAYS, period="10y")
+    bundle = ml.run(raw, tickers, earnings=client.get_earnings_dates(tickers))
+    if bundle is not None:
+        bundle["exposures"] = policy.exposures(ml.prepare(raw), tickers)
+    return bundle
+
+
+def load_ml_bundle():
+    """
+    Long-term + next-session model outputs (see src/ml_predictor.py), plus
+    policy-channel exposures for every modelled stock. Cached 6h and refreshed
+    once a new session completes; the first run downloads ~10 years for ~100
+    tickers.
+    """
+    holdings, session = holdings_yf(), ml.session_key()
+    bundle = _ml_bundle_cached(holdings, session)
+    if bundle is None:
+        _ml_bundle_cached.clear(holdings, session)
+    return bundle
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _ml_prediction_cached(yf_ticker: str, source: str):
-    """Train + predict a 20-day direction on ~4y daily history. Cached 30 min."""
-    return ml_predict(MarketDataClient(source).get_stock_history(yf_ticker, days=1460))
+def _policy_backdrop_cached(holdings: tuple):
+    raw = MarketDataClient().get_batch_history(
+        list(holdings) + policy.policy_symbols(), days=1200, period="5y")
+    data = ml.prepare(raw)
+    return {
+        "snapshot": policy.factor_snapshot(data),
+        "market_vol": policy.market_volatility(data),
+        "exposures": policy.exposures(data, list(holdings)),
+    }
 
 
-def load_ml_prediction(yf_ticker: str):
-    return _ml_prediction_cached(yf_ticker, data_source())
+def load_policy_backdrop():
+    """Policy-channel moves, market volatility and holdings' exposures (cached 30 min)."""
+    holdings = holdings_yf()
+    out = _policy_backdrop_cached(holdings)
+    if not out["snapshot"]:
+        _policy_backdrop_cached.clear(holdings)
+    return out
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _peer_comparison_cached(display_ticker: str, window_days: int, source: str):
-    return MarketDataClient(source).get_peer_comparison(display_ticker, window_days=window_days)
+def _peer_comparison_cached(display_ticker: str, window_days: int):
+    return MarketDataClient().get_peer_comparison(display_ticker, window_days=window_days)
 
 
 def load_peer_comparison(display_ticker: str, window_days: int = 180):
-    source = data_source()
-    pc = _peer_comparison_cached(display_ticker, window_days, source)
+    pc = _peer_comparison_cached(display_ticker, window_days)
     if pc is None:
-        _peer_comparison_cached.clear(display_ticker, window_days, source)
+        _peer_comparison_cached.clear(display_ticker, window_days)
     return pc
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _todays_moves_cached(yf_tickers: tuple, source: str):
+def _todays_moves_cached(yf_tickers: tuple):
     data = load_batch_history(yf_tickers, days=5)
     out = {}
     for t, h in data.items():
@@ -189,19 +222,14 @@ def _todays_moves_cached(yf_tickers: tuple, source: str):
 
 def load_todays_moves(yf_tickers: tuple):
     """Return {yf_ticker: today's % change} from the last two daily closes."""
-    source = data_source()
-    moves = _todays_moves_cached(yf_tickers, source)
+    moves = _todays_moves_cached(yf_tickers)
     if yf_tickers and not moves:
-        _todays_moves_cached.clear(yf_tickers, source)
+        _todays_moves_cached.clear(yf_tickers)
     return moves
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _batch_history_cached(tickers: tuple, days: int, source: str):
-    if source == "eastmoney":
-        data = em.get_batch_history(list(tickers), days)
-        if len(data) >= len(tickers) / 2:
-            return data
+def _batch_history_cached(tickers: tuple, days: int):
     import yfinance as yf
     if not tickers:
         return {}
@@ -228,10 +256,9 @@ def _batch_history_cached(tickers: tuple, days: int, source: str):
 
 def load_batch_history(tickers: tuple, days: int = 90):
     """Batch-download daily history for several tickers (compare grid)."""
-    source = data_source()
-    data = _batch_history_cached(tickers, days, source)
+    data = _batch_history_cached(tickers, days)
     if tickers and not data:
-        _batch_history_cached.clear(tickers, days, source)
+        _batch_history_cached.clear(tickers, days)
     return data
 
 
@@ -258,16 +285,26 @@ def news_configured() -> bool:
     return NewsClient().configured
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def load_policy_news(symbols: tuple):
+    """Market + holdings headlines (last 7 days) that mention a policy topic."""
+    client = NewsClient()
+    items = client.get_market_news("general", limit=100)
+    for sym in symbols:
+        items += client.get_company_news(sym)
+    return policy.tag_policy_news(items)
+
+
 # ────────────────────────────────────────────────────────────
 # Market-regime loader + badge (deterministic; no API key needed)
 # ────────────────────────────────────────────────────────────
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _market_regime_cached(source: str):
+def _market_regime_cached():
     from src.market_regime import compute_regime
     indices = load_market_summary()
     try:
-        movers = MarketDataClient(source).get_trending_stocks(n=40, market="all")
+        movers = MarketDataClient().get_trending_stocks(n=40, market="all")
     except Exception:
         movers = []
     return compute_regime(indices, movers)
@@ -279,11 +316,10 @@ def load_market_regime():
     breadth + top-mover spread. Reuses the cached indices snapshot; the movers
     fetch is best-effort and the regime renormalises if it is unavailable.
     """
-    source = data_source()
-    regime = _market_regime_cached(source)
+    regime = _market_regime_cached()
     # All components None ⇔ no market data at all — don't pin a bogus CALM.
     if all(v is None for v in regime.get("components", {}).values()):
-        _market_regime_cached.clear(source)
+        _market_regime_cached.clear()
     return regime
 
 

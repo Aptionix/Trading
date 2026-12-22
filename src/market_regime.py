@@ -19,16 +19,12 @@ Inputs (all already fetched elsewhere — no new credentials needed)
   - Equity-index breadth/trend — today's % moves across S&P / NASDAQ / Dow / FTSE
   - Top-mover spread           — advancers vs decliners among today's big movers
 
-News sentiment (the 4th signal you picked) is read by the DeepSeek advisor,
-which sees headlines directly; the deterministic regime here stays purely
-numeric so the dashboard still works with no API key.
+The regime is purely numeric, so it works with no API key.
 
 These are educational signals, NOT financial advice.
 """
 
 from typing import Dict, Any, List, Optional
-
-from src.technical_analysis import label_for_score
 
 
 # ────────────────────────────────────────────────────────────
@@ -249,28 +245,3 @@ def apply_regime_to_score(score: int, regime: Dict[str, Any]) -> int:
     else:
         out = score * short_f + bias
     return int(_clamp(round(out), -100, 100))
-
-
-def adjusted_recommendation(score: int, regime: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Convenience: return the regime-adjusted score and its label alongside the
-    raw ones, plus a short note on what the regime changed.
-
-    Returns {raw_score, raw_label, adj_score, adj_label, note}.
-    """
-    adj_score = apply_regime_to_score(score, regime)
-    raw_label = label_for_score(score)
-    adj_label = label_for_score(adj_score)
-    delta = adj_score - score
-    if delta == 0:
-        note = "unchanged by market regime"
-    else:
-        note = (f"{regime.get('regime', '—').title()} market "
-                f"{'lifted' if delta > 0 else 'cut'} conviction by {abs(delta)} pts")
-    return {
-        "raw_score": score,
-        "raw_label": raw_label,
-        "adj_score": adj_score,
-        "adj_label": adj_label,
-        "note": note,
-    }
