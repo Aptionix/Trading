@@ -6,7 +6,7 @@ import streamlit as st
 from src import policy
 from src.market_data import ticker_name
 from src.dashboard_common import (
-    holdings_yf, load_ml_bundle, load_policy_backdrop, load_recommendations,
+    RETRY_AFTER_S, holdings_yf, load_ml_bundle, load_policy_backdrop, load_recommendations,
 )
 
 
@@ -233,18 +233,20 @@ def _render_technical() -> None:
 def render():
     st.title("Ideas")
     tab_lt, tab_st, tab_ta = st.tabs(["Long-term (3 months)", "Intraday (next session)", "Technical scan"])
+    with tab_ta:
+        _render_technical()
 
     with st.spinner("Training and validating models (first run downloads ~10 years of history "
                     "for ~100 stocks)…"):
         bundle = load_ml_bundle()
 
-    with tab_lt:
-        if bundle is None:
-            st.error("Market data unavailable: could not load benchmark history.")
-        else:
-            _render_long_term(bundle)
-    with tab_st:
-        if bundle is not None:
-            _render_intraday(bundle)
-    with tab_ta:
-        _render_technical()
+    for tab, render_tab in ((tab_lt, _render_long_term), (tab_st, _render_intraday)):
+        with tab:
+            if bundle is None:
+                st.error(f"Models unavailable: the market-data download failed or could not be "
+                         f"modelled. Retrying within {RETRY_AFTER_S // 60} minutes.")
+                continue
+            if bundle["incomplete"]:
+                st.warning(f"Some symbols are missing from the latest download, so they may be absent "
+                           f"below. Retrying within {RETRY_AFTER_S // 60} minutes.")
+            render_tab(bundle)

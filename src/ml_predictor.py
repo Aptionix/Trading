@@ -259,9 +259,12 @@ def _stock_frame(t: str, h: pd.DataFrame, bench: pd.DataFrame, macro: pd.DataFra
     d["bench_rng"] = ((bench["High"] - bench["Low"]) / bench["Open"].replace(0, np.nan)).reindex(idx)
     d["earn_next"] = _earnings_next(idx, market_of(t), earnings)
 
-    # A London close comes before the same day's US close, so UK rows see the previous
-    # US session's backdrop — identical in training and live scoring.
-    mac = (macro.shift(1) if market_of(t) == "UK" else macro).reindex(idx).ffill()
+    # A London close comes before the same day's US close, so UK rows see the last US
+    # session completed before that day — identical in training and live scoring.
+    if market_of(t) == "UK":
+        mac = macro.reindex(idx - pd.Timedelta(days=1), method="ffill").set_axis(idx)
+    else:
+        mac = macro.reindex(idx).ffill()
     for col in mac.columns:
         d[col] = mac[col]
 

@@ -114,7 +114,8 @@ def _summary(ctx) -> List[str]:
     lines = []
     reg = ctx["regime"] or {}
     mv = ctx["backdrop"].get("market_vol")
-    mood = f"Market mood {reg.get('regime', '—')} (stress {reg.get('stress', 0):.0f}/100)"
+    mood = (f"Market mood {reg['regime']} (stress {reg['stress']:.0f}/100)" if reg
+            else "Market mood unavailable (no market data)")
     if mv:
         mood += f"; S&P 500 1-month volatility {mv['vol_1m']:.0%}, above {mv['percentile']:.0%} of the last 3 years"
     lines.append(mood)

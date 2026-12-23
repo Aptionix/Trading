@@ -7,6 +7,7 @@ these loaders shares the same cached results (and the same rate-limit budget).
 """
 
 import time
+import traceback
 from typing import Optional
 
 import os
@@ -90,9 +91,26 @@ def load_ticker_markers(t212_ticker: str):
 
 # Yahoo occasionally fails a burst of requests (throttling / transient network
 # drops). A failed fetch returns an empty result, which st.cache_data would
-# otherwise pin for the whole TTL — so each yfinance-backed loader evicts its
-# own cache entry when the fetch came back empty, letting the next rerun retry
-# instead of showing empty charts and zeroed moves for minutes.
+# otherwise pin for the whole TTL. Each yfinance-backed loader therefore goes
+# through _fetch: a failed result is evicted so a later rerun retries it, but at
+# most once every RETRY_AFTER_S seconds, so reruns do not hammer a throttled source.
+
+RETRY_AFTER_S = 180
+_failed: dict = {}  # (loader, args) -> (time of the failed fetch, its result)
+
+
+def _fetch(loader, *args, failed=lambda out: not out):
+    key = (loader, args)
+    if key in _failed and time.time() - _failed[key][0] < RETRY_AFTER_S:
+        return _failed[key][1]
+    out = loader(*args)
+    if failed(out):
+        loader.clear(*args)
+        _failed[key] = (time.time(), out)
+    else:
+        _failed.pop(key, None)
+    return out
+
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _history_cached(yf_ticker: str, days: int):
@@ -100,10 +118,7 @@ def _history_cached(yf_ticker: str, days: int):
 
 
 def load_history(yf_ticker: str, days: int = 120):
-    hist = _history_cached(yf_ticker, days)
-    if hist.empty:
-        _history_cached.clear(yf_ticker, days)
-    return hist
+    return _fetch(_history_cached, yf_ticker, days, failed=lambda h: h.empty)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -114,10 +129,7 @@ def _intraday_cached(yf_ticker: str, days: int, interval_minutes: int):
 
 
 def load_intraday(yf_ticker: str, days: int = 60, interval_minutes: int = 240):
-    hist = _intraday_cached(yf_ticker, days, interval_minutes)
-    if hist.empty:
-        _intraday_cached.clear(yf_ticker, days, interval_minutes)
-    return hist
+    return _fetch(_intraday_cached, yf_ticker, days, interval_minutes, failed=lambda h: h.empty)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -126,10 +138,7 @@ def _market_summary_cached():
 
 
 def load_market_summary():
-    indices = _market_summary_cached()
-    if not indices:
-        _market_summary_cached.clear()
-    return indices
+    return _fetch(_market_summary_cached)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -138,7 +147,7 @@ def _recommendations_cached(market: str):
 
 
 def load_recommendations(market: str):
-    return _recommendations_cached(market)
+    return _fetch(_recommendations_cached, market)
 
 
 def holdings_yf() -> tuple:
@@ -157,9 +166,20 @@ def _ml_bundle_cached(holdings: tuple, session: str):
     client = MarketDataClient()
     raw = client.get_batch_history(tickers + policy.policy_symbols() + ml.VOL_INDEX,
                                    days=ml.HISTORY_DAYS, period="10y")
-    bundle = ml.run(raw, tickers, earnings=client.get_earnings_dates(tickers))
+    if ml.US_BENCH not in raw:
+        return None
+    try:
+        bundle = ml.run(raw, tickers, earnings=client.get_earnings_dates(tickers))
+    except Exception:
+        traceback.print_exc()  # logged here; pages show the models as unavailable
+        return None
     if bundle is not None:
         bundle["exposures"] = policy.exposures(ml.prepare(raw), tickers)
+        # Throttling drops symbols from a batch silently: retry when a benchmark,
+        # a holding or more than a tenth of the universe is missing.
+        missing = [t for t in tickers if t not in raw]
+        bundle["incomplete"] = (policy.UK_BENCH not in raw or any(h not in raw for h in holdings)
+                                or len(missing) > 0.1 * len(tickers))
     return bundle
 
 
@@ -170,11 +190,8 @@ def load_ml_bundle():
     once a new session completes; the first run downloads ~10 years for ~100
     tickers.
     """
-    holdings, session = holdings_yf(), ml.session_key()
-    bundle = _ml_bundle_cached(holdings, session)
-    if bundle is None:
-        _ml_bundle_cached.clear(holdings, session)
-    return bundle
+    return _fetch(_ml_bundle_cached, holdings_yf(), ml.session_key(),
+                  failed=lambda b: b is None or b["incomplete"])
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -191,11 +208,9 @@ def _policy_backdrop_cached(holdings: tuple):
 
 def load_policy_backdrop():
     """Policy-channel moves, market volatility and holdings' exposures (cached 30 min)."""
-    holdings = holdings_yf()
-    out = _policy_backdrop_cached(holdings)
-    if not out["snapshot"]:
-        _policy_backdrop_cached.clear(holdings)
-    return out
+    want = set(policy.policy_symbols())
+    return _fetch(_policy_backdrop_cached, holdings_yf(),
+                  failed=lambda o: not {r["symbol"] for r in o["snapshot"]} >= want)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -204,10 +219,7 @@ def _peer_comparison_cached(display_ticker: str, window_days: int):
 
 
 def load_peer_comparison(display_ticker: str, window_days: int = 180):
-    pc = _peer_comparison_cached(display_ticker, window_days)
-    if pc is None:
-        _peer_comparison_cached.clear(display_ticker, window_days)
-    return pc
+    return _fetch(_peer_comparison_cached, display_ticker, window_days, failed=lambda pc: pc is None)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -223,10 +235,7 @@ def _todays_moves_cached(yf_tickers: tuple):
 
 def load_todays_moves(yf_tickers: tuple):
     """Return {yf_ticker: today's % change} from the last two daily closes."""
-    moves = _todays_moves_cached(yf_tickers)
-    if yf_tickers and not moves:
-        _todays_moves_cached.clear(yf_tickers)
-    return moves
+    return _fetch(_todays_moves_cached, yf_tickers, failed=lambda m: bool(yf_tickers) and not m)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -257,10 +266,7 @@ def _batch_history_cached(tickers: tuple, days: int):
 
 def load_batch_history(tickers: tuple, days: int = 90):
     """Batch-download daily history for several tickers (compare grid)."""
-    data = _batch_history_cached(tickers, days)
-    if tickers and not data:
-        _batch_history_cached.clear(tickers, days)
-    return data
+    return _fetch(_batch_history_cached, tickers, days, failed=lambda d: bool(tickers) and not d)
 
 
 # ────────────────────────────────────────────────────────────
@@ -316,12 +322,11 @@ def load_market_regime():
     Current market mood (CALM / CAUTIOUS / FEAR / PANIC) from VIX + index
     breadth + top-mover spread. Reuses the cached indices snapshot; the movers
     fetch is best-effort and the regime renormalises if it is unavailable.
+    Returns {} when there is no market data at all, rather than a stress-0 CALM.
     """
-    regime = _market_regime_cached()
-    # All components None ⇔ no market data at all — don't pin a bogus CALM.
-    if all(v is None for v in regime.get("components", {}).values()):
-        _market_regime_cached.clear()
-    return regime
+    no_data = lambda r: all(v is None for v in r.get("components", {}).values())
+    regime = _fetch(_market_regime_cached, failed=no_data)
+    return {} if no_data(regime) else regime
 
 
 def render_regime_badge(regime: dict, inline: bool = False) -> None:
