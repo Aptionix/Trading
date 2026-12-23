@@ -9,6 +9,7 @@ Three watchlists:
   UK_TOP20      — FTSE 100 top 20 by market cap (use .L suffix for yfinance)
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional
 import yfinance as yf
 import pandas as pd
@@ -406,26 +407,18 @@ class MarketDataClient:
         etf = info["etf"]
         symbols = list(dict.fromkeys(info["members"] + [etf]))
 
-        try:
-            # Fetch 2y so the trailing 1-year return has enough lookback;
-            # the rebased chart only uses the tail window_days slice.
-            raw = yf.download(
-                " ".join(symbols), period="2y", auto_adjust=True,
-                progress=False, group_by="ticker",
-            )
-        except Exception as e:
-            print(f"[market_data] peer download failed: {e}")
-            return None
+        # Fetch 2y so the trailing 1-year return has enough lookback;
+        # the rebased chart only uses the tail window_days slice.
+        data = self._batch_ohlc(symbols, days=730, period="2y")
 
         closes = {}
         for sym in symbols:
-            try:
-                if sym in raw.columns.get_level_values(0):
-                    s = raw[sym]["Close"].dropna()
-                    if len(s) > 5:
-                        closes[sym] = s
-            except Exception:
+            hist = data.get(sym)
+            if hist is None:
                 continue
+            s = hist["Close"].dropna()
+            if len(s) > 5:
+                closes[sym] = s
 
         if not closes:
             return None
@@ -490,25 +483,13 @@ class MarketDataClient:
             daily_change, rsi14, reasons — sorted by |score| descending.
         """
         tickers = self._market_tickers(market)
-
-        try:
-            raw = yf.download(
-                " ".join(tickers),
-                period="3mo",
-                auto_adjust=True,
-                progress=False,
-                group_by="ticker",
-            )
-        except Exception as e:
-            print(f"[market_data] recommendation download failed: {e}")
-            return []
+        data = self._batch_ohlc(tickers, days=92, period="3mo")
 
         recs = []
         for ticker in tickers:
             try:
-                if ticker in raw.columns.get_level_values(0):
-                    hist = raw[ticker].dropna()
-                else:
+                hist = data.get(ticker)
+                if hist is None:
                     continue
 
                 result = ta_analyze(hist)
@@ -528,6 +509,25 @@ class MarketDataClient:
         recs.sort(key=lambda x: abs(x["score"]), reverse=True)
         return recs[:top_n]
 
+    def get_batch_history(self, tickers: List[str], days: int, period: str) -> Dict[str, pd.DataFrame]:
+        """Daily OHLCV for many tickers. `period` is the yfinance equivalent of `days` (e.g. "10y")."""
+        return self._batch_ohlc(tickers, days=days, period=period)
+
+    def get_earnings_dates(self, tickers: List[str], limit: int = 48) -> Dict[str, pd.DatetimeIndex]:
+        """
+        Earnings announcement timestamps (tz-aware, past and scheduled) per ticker,
+        ~12 years at limit=48. Tickers whose lookup fails are left out.
+        """
+        def one(t):
+            try:
+                e = yf.Ticker(t).get_earnings_dates(limit=limit)
+                return t, (pd.DatetimeIndex(e.index) if e is not None and len(e) else None)
+            except Exception:
+                return t, None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return {t: idx for t, idx in pool.map(one, tickers) if idx is not None}
+
     # ---------------------------------------------------------------- #
     # Internal helpers                                                   #
     # ---------------------------------------------------------------- #
@@ -540,6 +540,28 @@ class MarketDataClient:
         if market == "uk":
             return UK_TOP20
         return ALL_WATCHLIST
+
+    def _batch_ohlc(self, tickers: List[str], days: int, period: str) -> Dict[str, pd.DataFrame]:
+        """Daily OHLCV per ticker from one yfinance batch download."""
+        try:
+            raw = yf.download(
+                " ".join(tickers), period=period, auto_adjust=True,
+                progress=False, group_by="ticker",
+            )
+        except Exception as e:
+            print(f"[market_data] batch download failed: {e}")
+            return {}
+
+        out = {}
+        for t in tickers:
+            try:
+                if t in raw.columns.get_level_values(0):
+                    hist = raw[t].dropna()
+                    if len(hist) > 1:
+                        out[t] = hist
+            except Exception:
+                continue
+        return out
 
     def _fetch_movers(
         self,

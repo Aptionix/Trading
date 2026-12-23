@@ -65,6 +65,8 @@ class SignalGenerator:
                         "target_weight": target_weight,
                         "current_weight": current_weight,
                         "deviation": round(abs(deviation), 4),
+                        "reason": (f"Weight {current_weight:.1%} vs target {target_weight:.0%} "
+                                   f"({deviation * 100:+.1f} pp)"),
                     })
         else:
             # Flag any single position that exceeds 25 % of the portfolio.
@@ -77,6 +79,7 @@ class SignalGenerator:
                         "target_weight": 0.25,
                         "current_weight": round(float(weight), 4),
                         "deviation": round(float(weight) - 0.25, 4),
+                        "reason": f"Weight {weight:.1%} of invested value, above the 25% single-position cap",
                     })
 
         return signals
@@ -101,7 +104,8 @@ class SignalGenerator:
                     "ticker": position["ticker"],
                     "action": "HOLD/BUY_ON_DIPS",
                     "momentum_strength": round(float(position["ppl_percent"]), 2),
-                    "reason": "Strong positive momentum",
+                    "reason": (f"Up {position['ppl_percent']:.1f}% vs your average cost; "
+                               f"one of your 3 best-performing positions"),
                 })
 
         return signals

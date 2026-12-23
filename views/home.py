@@ -81,7 +81,7 @@ def render():
     # Actions + recommendations
     with col_side:
         st.markdown("**Suggested Actions**")
-        actions_box = st.container(height=140)
+        actions_box = st.container(height=170)
         with actions_box:
             signals = SignalGenerator(df, total_value).get_all_signals()
             flagged = signals["rebalance"] + signals["momentum"] + signals["risk_reduction"]
@@ -89,20 +89,20 @@ def render():
                 st.caption("Portfolio balanced — nothing flagged.")
             else:
                 for s in flagged[:8]:
-                    st.markdown(f"• **{s.get('ticker','—')}** → {s['action']}")
+                    st.markdown(f"• **{s.get('ticker','—')}** → {s['action']}  \n"
+                                f"<span style='color:#8b919c;font-size:12px'>{s.get('reason', '')}</span>",
+                                unsafe_allow_html=True)
 
-        st.markdown("**Buy / Sell Ideas**")
-        recs_box = st.container(height=150)
+        st.markdown("**Technical Long / Short Ideas** · see Ideas for long-term and intraday")
+        recs_box = st.container(height=210)
         with recs_box:
             recs = load_recommendations("all")
             longs = [r for r in recs if r["score"] > 0][:3]
             shorts = [r for r in recs if r["score"] < 0][:3]
-            for r in longs:
+            for r, label, color in [(r, "▲ LONG", GREEN) for r in longs] + [(r, "▼ SHORT", RED) for r in shorts]:
+                why = "; ".join(r["fresh_signals"][:2] or r["reasons"][:2])
                 st.markdown(
-                    f"<span style='color:{GREEN}'>▲ LONG</span> **{r['ticker']}** "
-                    f"({r['score']:+d})", unsafe_allow_html=True)
-            for r in shorts:
-                st.markdown(
-                    f"<span style='color:{RED}'>▼ SHORT</span> **{r['ticker']}** "
-                    f"({r['score']:+d})", unsafe_allow_html=True)
+                    f"<span style='color:{color}'>{label}</span> **{r['ticker']}** "
+                    f"({r['score']:+d})  \n<span style='color:#8b919c;font-size:12px'>{why}</span>",
+                    unsafe_allow_html=True)
 

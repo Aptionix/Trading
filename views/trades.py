@@ -1,13 +1,14 @@
-"""Trades & Charts — per-stock chart with your buy/sell points, TA, ML + holdings table."""
+"""Trades & Charts — per-stock chart with your buy/sell points, TA, models + holdings table."""
 
 import pandas as pd
 import streamlit as st
 
+from src import policy
 from src.market_data import t212_ticker_to_yf
 from src.technical_analysis import analyze as ta_analyze
 from src.dashboard_common import (
     GREEN, RED, BLUE, get_portfolio_frame, load_history, load_intraday,
-    load_ticker_markers, load_ml_prediction, build_candlestick,
+    load_ticker_markers, load_ml_bundle, build_candlestick,
 )
 import plotly.graph_objects as go
 
@@ -107,7 +108,7 @@ def render():
                 x=[marker_x(m["date"]) for m in sells],
                 y=[m["price"] for m in sells], mode="markers", name="Your SELL",
                 marker=dict(symbol="triangle-down", size=14, color=RED, line=dict(width=1, color="white")),
-                text=[f"SELL {m['quantity']} @ {m['price']:.2f}" for m in sells], hoverinfo="text"))
+                text=[f"SELL {abs(m['quantity'])} @ {m['price']:.2f}" for m in sells], hoverinfo="text"))
 
         fig.update_layout(height=500, yaxis_title="Price")
         st.plotly_chart(fig, use_container_width=True)
@@ -136,27 +137,44 @@ def render():
                 for reason in ta["reasons"]:
                     st.write(f"• {reason}")
 
-        # ML
-        st.markdown("#### Machine Learning Prediction")
-        with st.spinner("Training gradient-boosting model on ~4y daily history…"):
-            ml = load_ml_prediction(yf_ticker)
-        if ml is None:
-            st.info("Not enough history to train a reliable model.")
+        # Models + policy exposure for this holding
+        st.markdown("#### Models & Policy Exposure")
+        with st.spinner("Training and validating models (first run downloads ~10 years of history)…"):
+            bundle = load_ml_bundle()
+        lt = bundle["lt"].loc[yf_ticker] if bundle and yf_ticker in bundle["lt"].index else None
+        nxt = bundle["st"].loc[yf_ticker] if bundle and yf_ticker in bundle["st"].index else None
+        exps = bundle.get("exposures") if bundle else None
+        exp = exps.loc[yf_ticker] if exps is not None and not exps.empty and yf_ticker in exps.index else None
+        if lt is None and nxt is None:
+            st.info("Not enough history to model this holding.")
         else:
-            up = ml["direction"] == "UP"
+            lt_rec = bundle["lt_eval"]["model"]
             p = st.columns(4)
-            p[0].metric(f"{ml['horizon_days']}-day Direction", "▲ UP" if up else "▼ DOWN")
-            p[1].metric("Confidence (P up)", f"{ml['probability_up']:.0%}")
-            p[2].metric("Backtest Accuracy", f"{ml['backtest_accuracy']:.0%}")
-            p[3].metric("Training Samples", f"{ml['n_train']:,}")
-            acc = ml["backtest_accuracy"]
-            if acc >= 0.55:
-                st.success(f"Model beat a coin flip on unseen data ({acc:.0%} over "
-                           f"{ml['horizon_days']} days). One input among many — not a trigger.")
-            else:
-                st.warning(f"Out-of-sample accuracy {acc:.0%} — near chance. Little edge; be skeptical.")
-            drivers = ", ".join(f"{n} ({i:.0%})" for n, i in ml["top_features"])
-            st.caption(f"Predicting {ml['horizon_days']} trading days ahead · drivers: {drivers}")
+            p[0].metric("Long-term screen", f"{int(lt['passed'])}/4" if lt is not None else "—")
+            p[1].metric("Model P(beat benchmark, 3m)",
+                        f"{lt['prob']:.0%}" if lt is not None and lt_rec["edge"] else "—",
+                        help=f"Long-term model: {lt_rec['verdict']} (out-of-sample AUC {lt_rec['auc_3y']:.3f})")
+            p[2].metric("Next-session range", f"{nxt['exp_range']:.1%}" if nxt is not None else "—")
+            p[3].metric("Policy channels, 1m", f"{exp['policy_impact']:+.1%}" if exp is not None else "—",
+                        help="Implied return from last month's moves in the channels (rates / dollar / "
+                             "oil / China) this holding is significantly exposed to")
+            with st.expander("Why"):
+                if lt is not None:
+                    st.markdown("**Long-term screen**")
+                    for line in lt["screen_reasons"]:
+                        st.write(f"• {line}")
+                    st.markdown("**Long-term model drivers**"
+                                + ("" if lt_rec["edge"] else " · model has no demonstrated edge"))
+                    for line in lt["model_drivers"]:
+                        st.write(f"• {line}")
+                if nxt is not None:
+                    st.markdown("**Next session**")
+                    for line in nxt["reasons"]:
+                        st.write(f"• {line}")
+                if exp is not None:
+                    st.markdown("**Policy exposure**")
+                    for line in policy.exposure_reasons(exp):
+                        st.write(f"• {line}")
 
     # ── Holdings table (moved here from Composition) ──
     st.divider()

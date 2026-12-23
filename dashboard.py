@@ -8,8 +8,11 @@ Sidebar navigation across:
     Compare Charts    multi-ticker grid / overlaid comparison (holdings, watchlist, custom)
     Peer Comparison   a holding vs its industry peers + sector ETF
     News              market + industry + per-holding headlines (Finnhub)
-    Suggested Actions portfolio signals + per-holding technical & ML actions
-    Long / Short      trending long/short ideas
+    Macro & Policy    policy-channel moves, holdings' exposure, policy headlines
+    Suggested Actions portfolio signals + per-holding technical, model and policy view
+    Ideas             long-term candidates, intraday planning, technical scan
+
+The sidebar "Email report" button sends the current analysis on demand.
 
 Run with:
     streamlit run dashboard.py
@@ -18,7 +21,7 @@ Run with:
 import streamlit as st
 from dotenv import load_dotenv
 
-from views import home, trades, compare, peers, news, actions, recommendations
+from views import home, trades, compare, peers, news, macro, actions, recommendations, report
 from src.dashboard_common import render_sidebar_indices, render_sidebar_holdings, DEMO
 
 load_dotenv()
@@ -36,8 +39,9 @@ pages = [
     st.Page(compare.render,         title="Compare Charts",    url_path="compare"),
     st.Page(peers.render,           title="Peer Comparison",   url_path="peers"),
     st.Page(news.render,            title="News",              url_path="news"),
+    st.Page(macro.render,           title="Macro & Policy",    url_path="macro"),
     st.Page(actions.render,         title="Suggested Actions", url_path="actions"),
-    st.Page(recommendations.render, title="Long / Short Ideas", url_path="ideas"),
+    st.Page(recommendations.render, title="Ideas",             url_path="ideas"),
 ]
 pg = st.navigation(pages, position="hidden")
 
@@ -53,6 +57,7 @@ with st.sidebar:
 
     for p in pages:
         st.page_link(p)
+    report.render_button()
     st.divider()
 
     # Fill the lower sidebar space with live boxes

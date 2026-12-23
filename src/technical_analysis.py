@@ -84,6 +84,24 @@ def obv(close: pd.Series, volume: pd.Series) -> pd.Series:
     return (direction * volume).cumsum()
 
 
+def label_for_score(score: int) -> str:
+    """
+    Map a -100..+100 conviction score to a long/short label.
+
+    Shared so the market-regime adjustment relabels a stock with the same
+    thresholds the raw technical recommendation uses.
+    """
+    if score >= 50:
+        return "STRONG LONG"
+    if score >= 20:
+        return "LONG"
+    if score <= -50:
+        return "STRONG SHORT"
+    if score <= -20:
+        return "SHORT"
+    return "NEUTRAL"
+
+
 def _detect_cross(fast: pd.Series, slow: pd.Series) -> int:
     """
     Detect a fresh crossover of `fast` over/under `slow` on the latest bar.
@@ -270,16 +288,7 @@ def analyze(history: pd.DataFrame) -> Optional[Dict[str, Any]]:
 
     score = int(max(-100, min(100, score)))
 
-    if score >= 50:
-        rec = "STRONG LONG"
-    elif score >= 20:
-        rec = "LONG"
-    elif score <= -50:
-        rec = "STRONG SHORT"
-    elif score <= -20:
-        rec = "SHORT"
-    else:
-        rec = "NEUTRAL"
+    rec = label_for_score(score)
 
     return {
         "price": round(price, 2),
